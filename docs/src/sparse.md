@@ -511,6 +511,10 @@ AppleAccelerate.solve
 AppleAccelerate.solve!
 AppleAccelerate.refactor!
 AppleAccelerate.LinearAlgebra.issuccess(::AppleAccelerate.AAFactorization)
+AppleAccelerate.factorization_kind
+AppleAccelerate.has_inertia
+AppleAccelerate.factored_matrix
+AppleAccelerate.Base.size(::AppleAccelerate.AAFactorization)
 AppleAccelerate.SparseArrays.nonzeros(::AppleAccelerate.AASparseMatrix)
 AppleAccelerate.AAPreconditioner
 AppleAccelerate.solve_workspace_size

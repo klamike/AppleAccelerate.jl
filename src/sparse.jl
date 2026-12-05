@@ -1247,7 +1247,7 @@ square matrix (macOS 15.5+) and QR for others. Like [`factor`](@ref),
 real symmetric) `S` as its lower triangle.
 """
 mutable struct AAFactorization{T<:vTypes} <: LinearAlgebra.Factorization{T}
-    matrixObj::AASparseMatrix{T}
+    _matrix::AASparseMatrix{T}
     _factorization::SparseOpaqueFactorization{T}
     # Options of the last factor! / refactor! (see `_numeric_options_with`).
     _symbolic_options::SparseSymbolicFactorOptions
@@ -1598,25 +1598,25 @@ function factor!(aa_fact::AAFactorization{T},
         if kind == SparseFactorizationTBD
             # Cholesky for Hermitian (incl. real symmetric); LU for square
             # non-Hermitian (macOS 15.5+); QR otherwise.
-            nrow, ncol = size(aa_fact.matrixObj)
+            nrow, ncol = size(aa_fact._matrix)
             lu_ok = something(_macos_version[], v"0.0.0") >= v"15.5"
             # A complex symmetric (not Hermitian) matrix stored as one triangle goes
             # to LDLᵀ: libSparse's LU does not read the symmetric storage correctly.
-            kind = ishermitian(aa_fact.matrixObj) ? SparseFactorizationCholesky :
-                   issymmetric(aa_fact.matrixObj) ? SparseFactorizationLDLT :
+            kind = ishermitian(aa_fact._matrix) ? SparseFactorizationCholesky :
+                   issymmetric(aa_fact._matrix) ? SparseFactorizationLDLT :
                    (nrow == ncol && lu_ok)        ? SparseFactorizationLU :
                                                     SparseFactorizationQR
         end
         # a symmetric factorization of a rectangular matrix: DimensionMismatch, as
         # LinearAlgebra's cholesky and ldlt throw (libSparse reports a parameter error)
-        kind in _SYMMETRIC_KINDS && LinearAlgebra.checksquare(aa_fact.matrixObj)
-        _check_storage(kind, aa_fact.matrixObj)
-        _check_scaling(kind, aa_fact.matrixObj, nfopts.scalingMethod)
-        _check_view(kind, aa_fact.matrixObj)
+        kind in _SYMMETRIC_KINDS && LinearAlgebra.checksquare(aa_fact._matrix)
+        _check_storage(kind, aa_fact._matrix)
+        _check_scaling(kind, aa_fact._matrix, nfopts.scalingMethod)
+        _check_view(kind, aa_fact._matrix)
         _check_order(kind, sfopts.orderMethod)
-        # matrixObj.matrix holds raw pointers into the CSC buffers; keep the
+        # _matrix.matrix holds raw pointers into the CSC buffers; keep the
         # owning wrapper alive across the factorization call.
-        fact = GC.@preserve aa_fact SparseFactor(kind, aa_fact.matrixObj.matrix, sfopts, nfopts)
+        fact = GC.@preserve aa_fact SparseFactor(kind, aa_fact._matrix.matrix, sfopts, nfopts)
         message = _take_reported_error()
         if fact.status == SparseStatusOk || (!check && _numerical_failure(fact))
             # with check = false, a failed factorization is kept; its symbolic
@@ -1661,6 +1661,54 @@ for them; for LDLᵀ, [`inertia`](@ref) counts the zero pivots.
 """
 LinearAlgebra.issuccess(f::AAFactorization) = f._factorization.status == SparseStatusOk
 
+"""
+    size(f::AAFactorization)
+    size(f::AAFactorization, d)
+
+The size of the factored matrix.
+"""
+Base.size(f::AAFactorization) = size(f._matrix)
+Base.size(f::AAFactorization, d::Integer) = size(f._matrix, d)
+
+"""
+    factored_matrix(f::AAFactorization) -> AASparseMatrix
+
+The matrix that `f` factors: the last one given to [`refactor!`](@ref), or the one `f`
+was built from. It shares its values with `f`: after changing them through
+[`nonzeros`](@ref SparseArrays.nonzeros(::AASparseMatrix)), [`refactor!`](@ref)`(f)`
+refactorizes `f` with them.
+"""
+factored_matrix(f::AAFactorization) = f._matrix
+
+"""
+    factorization_kind(f::AAFactorization) -> Union{SparseFactorization_t, Nothing}
+
+The kind of the factorization that `f` holds, as libSparse computed it, or `nothing`
+if `f` has not been factorized yet (with [`factor!`](@ref) or a solve). The default
+kinds resolve to the variant libSparse uses: `:ldlt` (`SparseFactorizationLDLT`) to
+`SparseFactorizationLDLTTPP`, and `:lu` (`SparseFactorizationLU`) to
+`SparseFactorizationLUTPP`. A factorization that failed with `check = false` has a
+kind too; [`issuccess`](@ref LinearAlgebra.issuccess(::AAFactorization)) tells whether
+it succeeded.
+"""
+factorization_kind(f::AAFactorization) =
+    f._factorization.status == SparseYetToBeFactored ? nothing :
+    f._factorization.symbolicFactorization.type
+
+"""
+    has_inertia(f::AAFactorization) -> Bool
+
+Whether [`inertia`](@ref) can tell the inertia of the factored matrix: for a
+successful Cholesky factorization (positive definite), and for an LDLᵀ factorization
+with threshold partial pivoting (`SparseFactorizationLDLTTPP`, which `:ldlt` resolves
+to) of a real symmetric or complex Hermitian matrix.
+"""
+function has_inertia(f::AAFactorization{T}) where T
+    kind = factorization_kind(f)
+    kind == SparseFactorizationCholesky && return issuccess(f)
+    return kind == SparseFactorizationLDLTTPP && !(T <: Complex && !ishermitian(f._matrix))
+end
+
 # Throw the exception for a libSparse status. SparseStatusOk is a no-op, so callers can
 # write `_libsparse_throw(result.status, ...)` after every libSparse call. `kind` is the
 # factorization kind, which selects the LinearAlgebra exception for a numerical
@@ -1697,7 +1745,7 @@ _kind(f::AAFactorization) = f._factorization.symbolicFactorization.type
 
 # The rows of the right-hand side and of the solution: CholeskyAtA solves AᵀA x = b.
 function _solve_dims(f::AAFactorization)::Tuple{Int,Int}
-    m, n = size(f.matrixObj)::Tuple{Int,Int}
+    m, n = size(f._matrix)::Tuple{Int,Int}
     f._factorization.status != SparseYetToBeFactored &&
         _kind(f) == SparseFactorizationCholeskyAtA && return (n, n)
     return (m, n)
@@ -1732,7 +1780,7 @@ end
 # libSparse's LU factorizations of a transpose or an adjoint give wrong solutions for
 # several right-hand sides at once, and right ones for one at a time
 _by_column(f::AAFactorization, B::AbstractVecOrMat) =
-    size(B, 2) > 1 && _refactor_family(_kind(f)) == :LU && _view(f.matrixObj) !== :none
+    size(B, 2) > 1 && _refactor_family(_kind(f)) == :LU && _view(f._matrix) !== :none
 
 # x = A \ b, and in place, with the computed factorization `f` of A
 function _solve!(f::AAFactorization{T}, b::StridedVecOrMat{T}, x::StridedVecOrMat{T}) where T
@@ -1786,7 +1834,7 @@ Equivalent to `ldiv!(f, xb)`. For a rectangular `A`, `xb` is a vector of
 """
 function solve!(aa_fact::AAFactorization{T}, xb::StridedVecOrMat{T}) where T<:vTypes
     factor!(aa_fact)
-    m, n = size(aa_fact.matrixObj)
+    m, n = size(aa_fact._matrix)
     # (libSparse treats a CholeskyAtA of a rectangular matrix as the other rectangular
     # factorizations here)
     xb isa StridedMatrix && m != n && throw(ArgumentError(
@@ -1882,7 +1930,7 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
         "the failed factorization ($status) has no symbolic factorization to reuse " *
         "(the matrix is structurally singular); build a new factorization with factor"))
     _check_storage(aa_fact._factorization.symbolicFactorization.type, A)
-    old = aa_fact.matrixObj
+    old = aa_fact._matrix
     size(old) == size(A) || throw(DimensionMismatch(
         "refactor! requires matching dimensions: factored matrix is $(size(old)), " *
         "new matrix is $(size(A))"))
@@ -1948,7 +1996,7 @@ function refactor!(aa_fact::AAFactorization{T}, A::AASparseMatrix{T};
     # Keep the new matrix alive: its CSC buffers now back the numeric factors'
     # input, and dropping the old wrapper avoids confusion about which values
     # the factorization reflects.
-    aa_fact.matrixObj = A
+    aa_fact._matrix = A
     # an argument error throws even with check = false
     (check || !_numerical_failure(new_fact)) && _throw_failure(new_fact, "refactor", message)
     return aa_fact
@@ -1958,7 +2006,7 @@ end
 # the matrix that `aa_fact` holds: one triangle of a symmetric (Hermitian) matrix, or both
 function refactor!(aa_fact::AAFactorization{T}, A::SparseMatrixCSC; options...) where T<:vTypes
     S = eltype(A) === T ? A : SparseMatrixCSC{T}(A)
-    old = aa_fact.matrixObj
+    old = aa_fact._matrix
     uplo = (old.matrix.structure.attributes & ATT_TRIANGLE_MASK) == ATT_UPPER_TRIANGLE ? :U : :L
     # only one triangle is read: test the values, as factor does
     ishermitian(old) && T <: Complex && !ishermitian(S) && throw(ArgumentError(
@@ -1974,7 +2022,7 @@ function refactor!(aa_fact::AAFactorization{T}, A::SparseMatrixCSC; options...) 
     return refactor!(aa_fact, _with_view(B, _view(old)); options...)
 end
 
-refactor!(aa_fact::AAFactorization; options...) = refactor!(aa_fact, aa_fact.matrixObj; options...)
+refactor!(aa_fact::AAFactorization; options...) = refactor!(aa_fact, aa_fact._matrix; options...)
 
 # LinearAlgebra-style spellings of `refactor!`, matching how SparseArrays exposes
 # symbolic-factorization reuse (`lu!(F, A)` for UMFPACK, `cholesky!(F, A)` /
@@ -2464,7 +2512,7 @@ end
 function solve!(aa_fact::AAFactorization{T}, xb::StridedVecOrMat{T},
                 workspace::Vector{UInt8}) where {T<:vTypes}
     _check_factored(aa_fact)
-    m, n = size(aa_fact.matrixObj)
+    m, n = size(aa_fact._matrix)
     m == n || throw(ArgumentError("an in-place workspace solve requires a square system"))
     _, cols = _check_solve_dims(aa_fact, xb)
     nrhs = xb isa AbstractVector ? 1 : size(xb, 2)
@@ -2735,7 +2783,7 @@ function update_partial_lu!(f::AAFactorization{T},
     t in (SparseFactorizationLUUnpivoted, SparseFactorizationLUSPP, SparseFactorizationLUTPP) ||
         throw(ArgumentError("update_partial_lu! requires an LUUnpivoted, LUSPP or " *
             "LUTPP factorization; f holds $t"))
-    old = f.matrixObj
+    old = f._matrix
     size(old) == size(A_new) || throw(DimensionMismatch(
         "update matrix size $(size(A_new)) ≠ factored size $(size(old))"))
     # libSparse checks neither: a different pattern gives wrong solutions, and a position
@@ -2762,7 +2810,7 @@ function update_partial_lu!(f::AAFactorization{T},
     message = _take_reported_error()
     # the numeric factors were updated in place, so f holds the result even if it failed
     f._factorization = newfac
-    f.matrixObj = A_new
+    f._matrix = A_new
     # an argument error throws even with check = false
     (check || !_numerical_failure(newfac)) && _throw_failure(newfac, "update_partial_lu", message)
     return f
@@ -2963,7 +3011,9 @@ definiteness or counting eigenvalues below a shift
 libSparse only reports inertia for the threshold-partial-pivoting variant,
 `SparseFactorizationLDLTTPP`. That is what the default `:ldlt` /
 `SparseFactorizationLDLT` resolves to; the `Unpivoted` and `SBK` variants throw an
-`ArgumentError`.
+`ArgumentError`. A successful Cholesky factorization has the inertia of a positive
+definite matrix, `(positive = n, zero = 0, negative = 0)`. [`has_inertia`](@ref) tells
+whether `inertia` applies.
 
 As Apple notes, pivots that are very close to zero make the computed inertia
 sensitive to the pivoting and zero tolerances.
@@ -2974,13 +3024,14 @@ function inertia(f::AAFactorization{T}) where {T<:vTypes}
         "inertia requires a successful factorization; call factor! first, or " *
         "refactor! after a failed one"))
     t = fac.symbolicFactorization.type
+    t == SparseFactorizationCholesky && return (positive = size(f, 1), zero = 0, negative = 0)
     # libSparse rejects every other kind through its reportError callback; check
     # the *resolved* type up front (default LDLT resolves to LDLTTPP).
     t == SparseFactorizationLDLTTPP || throw(ArgumentError(
         "inertia requires a SparseFactorizationLDLTTPP factorization (the default " *
         "`:ldlt`); f holds $t"))
     # libSparse returns (0, 0, 0) for a complex symmetric matrix, which has no inertia
-    T <: Complex && !ishermitian(f.matrixObj) && throw(ArgumentError(
+    T <: Complex && !ishermitian(f._matrix) && throw(ArgumentError(
         "inertia requires a Hermitian matrix; f holds a complex symmetric one"))
     rc, result = GC.@preserve f _inertia(fac)
     rc == 0 || error("SparseGetInertia failed with status $rc")

@@ -25,7 +25,7 @@ end
 # Apply the subfactor `S` of `f` from `ntasks` concurrent tasks, mixed with solves with
 # `f`; whether every product and solve is right.
 function concurrent_subfactor_ok(S, f, ntasks)
-    x = rand(size(S._parent.matrixObj, 2))
+    x = rand(size(S._parent, 2))
     y, z = S * x, S \ x
     ok = fill(false, ntasks)
     @sync for k in 1:ntasks
@@ -449,7 +449,7 @@ end
             try
                 f = AAFactorization(nonSymmetric)
                 # Verify the matrix is square
-                @test size(f.matrixObj)[1] == size(f.matrixObj)[2]
+                @test size(f, 1) == size(f, 2)
                 factor!(f, AppleAccelerate.SparseFactorizationCholesky)
             catch err3
             end
@@ -2195,12 +2195,12 @@ end
               round.(Int, 4 * K)
         # factor takes the wrappers too, stored as one triangle without testing the values
         f = AA.factor(Symmetric(K, :U), :ldlt)
-        @test issymmetric(f.matrixObj) && f.matrixObj._nzval == nonzeros(triu(K))
+        @test issymmetric(AA.factored_matrix(f)) && nonzeros(AA.factored_matrix(f)) == nonzeros(triu(K))
         @test AA.inertia(f) == half
         # ... with the factorization options
         f = AA.factor(Symmetric(K, :U), :ldlt; zero_tolerance = 1e3)
         @test AA.inertia(f).zero > 0
-        @test issymmetric(AA.factor(Hermitian(K + 2n * I, :L)).matrixObj)   # :auto: Cholesky
+        @test issymmetric(AA.factored_matrix(AA.factor(Hermitian(K + 2n * I, :L))))   # :auto: Cholesky
         @test Matrix(K) * AA.solve(AA.factor(Symmetric(tril(K), :L), :ldlt), b) ≈ b rtol = tol
         @test_throws ArgumentError AA.factor(Symmetric(K, :L), AA.SparseFactorizationCholeskyAtA)
         # the other triangle of the parent is ignored, as in Symmetric
@@ -2211,14 +2211,14 @@ end
         @test !issymmetric(A) && A._nzval == nonzeros(K)
         # the SparseMatrixCSC conveniences store it as one triangle for Cholesky and LDLᵀ
         f = AA.factor(K, :ldlt)
-        @test issymmetric(f.matrixObj) && f.matrixObj._nzval == nonzeros(tril(K))
+        @test issymmetric(AA.factored_matrix(f)) && nonzeros(AA.factored_matrix(f)) == nonzeros(tril(K))
         @test AA.inertia(f) == half
-        @test issymmetric(AA.factor(K + 2n * I).matrixObj)          # :auto: Cholesky
-        @test issymmetric(AAFactorization(K).matrixObj)
+        @test issymmetric(AA.factored_matrix(AA.factor(K + 2n * I)))          # :auto: Cholesky
+        @test issymmetric(AA.factored_matrix(AAFactorization(K)))
         @test Matrix(K) * AA.solve(K, b; kind = :ldlt) ≈ b rtol = tol
         # and as it is for LU and QR
         f = AA.factor(K, :lu)
-        @test !issymmetric(f.matrixObj)
+        @test !issymmetric(AA.factored_matrix(f))
         @test Matrix(K) * AA.solve(f, b) ≈ b rtol = tol
         @test Matrix(K) * AA.solve(K, b; kind = :lu) ≈ b rtol = tol
         @test Matrix(K) * AA.solve(AA.factor(K, :qr), b) ≈ b rtol = tol
@@ -2265,7 +2265,7 @@ end
         f = AA.factor(A)                                     # :auto: Hermitian, so Cholesky
         @test Matrix(H) * AA.solve(f, b) ≈ b rtol = tol
         @test AA.inertia(AA.factor(A, :ldlt)) == (positive = n, zero = 0, negative = 0)
-        @test ishermitian(AA.factor(H).matrixObj)            # stored as one triangle
+        @test ishermitian(AA.factored_matrix(AA.factor(H)))            # stored as one triangle
         @test_throws ArgumentError AA.factor(A, :lu)         # LU does not read it
         @test Matrix(H) * AA.solve(H, b) ≈ b rtol = tol
         # as in Hermitian, the imaginary part of the stored diagonal is ignored
@@ -2294,10 +2294,10 @@ end
         # through the SparseMatrixCSC conveniences: LU on the full storage for :auto,
         # one triangle for LDLᵀ
         f = AA.factor(C)
-        @test !issymmetric(f.matrixObj)
+        @test !issymmetric(AA.factored_matrix(f))
         @test Matrix(C) * AA.solve(f, b) ≈ b rtol = tol
         f = AA.factor(C, :ldlt)
-        @test issymmetric(f.matrixObj)
+        @test issymmetric(AA.factored_matrix(f))
         @test Matrix(C) * AA.solve(f, b) ≈ b rtol = tol
     end
     @testset "one-triangle storage: guards and entry points" begin
@@ -2334,7 +2334,43 @@ end
         @test 2 * Matrix(K) * AA.solve(Symmetric(sparse(Int.(K .* 2)), :U), b) ≈ b
         @test Matrix(H) * AA.solve(Hermitian(H, :U), complex(b)) ≈ b
         F = AAFactorization(Symmetric(K, :U))
-        @test issymmetric(F.matrixObj)
+        @test issymmetric(AA.factored_matrix(F))
         @test Matrix(K) * AA.solve(F, b) ≈ b
+    end
+
+    @testset "accessors" begin
+        AA = AppleAccelerate
+        n = 10
+        A = sprandn(n, n, 0.3) + 10I
+        H = A + A' + 40I
+        K = spdiagm(-1 => ones(n - 1), 0 => [(-1)^i * 4.0 for i in 1:n], 1 => ones(n - 1))
+        f = AAFactorization(A)
+        @test AA.factorization_kind(f) === nothing          # not factorized yet
+        @test !AA.has_inertia(f)
+        @test size(f) == (n, n) && size(f, 1) == n
+        @test AA.factored_matrix(f) isa AASparseMatrix{Float64}
+        factor!(f)
+        @test AA.factorization_kind(f) == AA.SparseFactorizationLUTPP   # :lu resolves to TPP
+        # the resolved kinds, and which have an inertia
+        for (M, k, kind, inertia) in ((A, :qr, AA.SparseFactorizationQR, false),
+                                      (Symmetric(H, :L), :cholesky, AA.SparseFactorizationCholesky, true),
+                                      (Symmetric(K, :L), :ldlt, AA.SparseFactorizationLDLTTPP, true),
+                                      (Symmetric(K, :L), AA.SparseFactorizationLDLTSBK, AA.SparseFactorizationLDLTSBK, false))
+            g = AA.factor(M, k)
+            @test AA.factorization_kind(g) == kind
+            @test AA.has_inertia(g) == inertia
+        end
+        # a Cholesky factorization has the inertia of a positive definite matrix
+        @test AA.inertia(AA.factor(Symmetric(H, :L), :cholesky)) == (positive = n, zero = 0, negative = 0)
+        # ... a failed one has none, but still a kind
+        c = AA.factor(Symmetric(K, :L), :cholesky; check = false)
+        @test AA.factorization_kind(c) == AA.SparseFactorizationCholesky && !AA.has_inertia(c)
+        @test_throws ArgumentError AA.inertia(c)
+        # the factored matrix shares its values with the factorization
+        g = AA.factor(Symmetric(H, :L), :cholesky)
+        nonzeros(AA.factored_matrix(g)) .*= 2
+        refactor!(g)
+        b = rand(n)
+        @test 2 * Matrix(H) * (g \ b) ≈ b
     end
 end
