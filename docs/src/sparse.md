@@ -25,8 +25,8 @@ g = AppleAccelerate.factor(S, :ldlt)                # pick the kind: :cholesky, 
 AppleAccelerate.inertia(g)                          # pivot signs of the LDLᵀ
 ```
 
-`factor(S)` picks Cholesky for a Hermitian matrix, LU for a square one (macOS
-15.5+) and QR otherwise. Like `factorize`, `factor` and `solve` test a
+`factor(S)` picks Cholesky for a Hermitian matrix (LDLᵀ if it is not positive
+definite), LU for a square one (macOS 15.5+) and QR otherwise. Like `factorize`, `factor` and `solve` test a
 `SparseMatrixCSC` for symmetry (but not for triangular structure), and for Cholesky
 and LDLᵀ store a symmetric (Hermitian) one as its lower triangle. They also take a
 `Symmetric` or `Hermitian` wrapper, e.g. `factor(Symmetric(L, :L), :ldlt)` for the
@@ -230,7 +230,7 @@ nothing # hide
 | `ldiv!(x, f, b)` | Solve `Ax = b`, store result in `x` |
 | `factor!(f)` | Explicitly compute the factorization |
 | `factor!(f, type)` | Compute factorization with specific type |
-| `factorize(A::AASparseMatrix)` | Create an `AAFactorization` from a sparse matrix |
+| `factorize(A::AASparseMatrix)` | Factorize an `AASparseMatrix` now, as `factor(A)` |
 
 ### Factorization options
 

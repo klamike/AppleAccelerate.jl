@@ -454,7 +454,7 @@ end
             catch err3
             end
             @test err3 isa ArgumentError
-            @test occursin("stored as one triangle", sprint(showerror, err3))
+            @test occursin("needs a symmetric or Hermitian matrix", sprint(showerror, err3))
             # no message is left over for a later call
             @test AppleAccelerate._take_reported_error() === nothing
         end
@@ -2372,5 +2372,52 @@ end
         refactor!(g)
         b = rand(n)
         @test 2 * Matrix(H) * (g \ b) ≈ b
+    end
+
+    @testset "choosing the kind" begin
+        AA = AppleAccelerate
+        n = 10
+        K = spdiagm(-1 => ones(n - 1), 0 => [(-1)^i * 4.0 for i in 1:n], 1 => ones(n - 1))
+        P = K + 20I
+        b = rand(n)
+        # :auto: Cholesky, and LDLᵀ for a matrix that is not positive definite
+        for M in (K, Symmetric(K, :L), AASparseMatrix(Symmetric(K, :U)))
+            f = AA.factor(M)
+            @test AA.factorization_kind(f) == AA.SparseFactorizationLDLTTPP
+            @test K * (f \ b) ≈ b
+            @test AA.inertia(f) == (positive = n ÷ 2, zero = 0, negative = n ÷ 2)
+        end
+        @test AA.factorization_kind(AA.factor(P)) == AA.SparseFactorizationCholesky
+        # ... but not when Cholesky is asked for
+        @test_throws PosDefException AA.factor(K, :cholesky)
+        @test !issuccess(AA.factor(K, :cholesky; check = false))
+        # factorize computes the factorization
+        f = factorize(AASparseMatrix(Symmetric(P, :L)))
+        @test issuccess(f) && AA.factorization_kind(f) == AA.SparseFactorizationCholesky
+        # factor! takes a Symbol
+        f = AAFactorization(AASparseMatrix(P))
+        factor!(f, :qr)
+        @test AA.factorization_kind(f) == AA.SparseFactorizationQR
+        @test_throws ArgumentError factor!(f, :nonsense)
+        # a factorization of a SparseMatrixCSC is stored as the kind needs
+        for (k, kind, one_triangle) in ((:lu, AA.SparseFactorizationLUTPP, false),
+                                        (:qr, AA.SparseFactorizationQR, false),
+                                        (:cholesky, AA.SparseFactorizationCholesky, true),
+                                        (:ldlt, AA.SparseFactorizationLDLTTPP, true))
+            f = AAFactorization(P)
+            factor!(f, k)
+            @test AA.factorization_kind(f) == kind
+            @test issymmetric(AA.factored_matrix(f)) == one_triangle
+            @test P * (f \ b) ≈ b
+        end
+        # another kind on a computed factorization throws; the same kind does not
+        f = AA.factor(P, :lu)
+        @test_throws "build a new factorization" factor!(f, :qr)
+        @test factor!(f, :lu) === f
+        @test factor!(f, AA.SparseFactorizationLU) === f
+        @test factor!(f) === f
+        f = AA.factor(Symmetric(K, :L), :ldlt)
+        @test factor!(f, :ldlt) === f
+        @test_throws ArgumentError factor!(f, :cholesky)
     end
 end

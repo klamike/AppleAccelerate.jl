@@ -1257,23 +1257,36 @@ mutable struct AAFactorization{T<:vTypes} <: LinearAlgebra.Factorization{T}
     # serializes the solves of a QR factorization, which give wrong results when they run
     # concurrently (see `_solving`)
     const _solve_lock::ReentrantLock
+    # the SparseMatrixCSC that `_matrix` was built from, until the first factorization:
+    # its storage (one triangle or both) is then chosen again for the kind (see `factor!`)
+    _source::Union{Nothing, SparseMatrixCSC}
 end
 
 # returns an AAFactorization containing A and a dummy "yet-to-be-factored" factorization.
-function AAFactorization(A::AASparseMatrix{T}) where T<:vTypes
+function AAFactorization(A::AASparseMatrix{T}, source::Union{Nothing, SparseMatrixCSC} = nothing) where T<:vTypes
     obj = AAFactorization(A, SparseOpaqueFactorization(T),
                           SparseSymbolicFactorOptions(), SparseNumericFactorOptions(T), UInt8[],
-                          ReentrantLock())
+                          ReentrantLock(), source)
     return finalizer(obj) do aa_fact
         # If it's yet-to-be-factored, then there's nothing to release
         _release(aa_fact._factorization)
     end
 end
 
-LinearAlgebra.factorize(A::AASparseMatrix{T}) where T<:vTypes = AAFactorization(A)
+"""
+    factorize(A::AASparseMatrix) -> AAFactorization
+
+Factorize `A` with the kind that [`factor`](@ref) picks by default (`:auto`), as
+`LinearAlgebra.factorize` does for other matrices. The same as `factor(A)`.
+"""
+LinearAlgebra.factorize(A::AASparseMatrix{T}) where T<:vTypes = factor(A)
 
 # julia's LinearAlgebra module doesn't provide similar constructors.
-AAFactorization(M::SparseMatrixCSC) = AAFactorization(_detect_structure(M, SparseFactorizationTBD))
+function AAFactorization(M::SparseMatrixCSC)
+    T = _aa_eltype(eltype(M))
+    S = eltype(M) === T ? M : SparseMatrixCSC{T}(M)
+    return AAFactorization(_detect_structure(S, SparseFactorizationTBD), S)
+end
 AAFactorization(M::_SymmetricCSC) = AAFactorization(AASparseMatrix(M))
 
 # The `AASparseMatrix` that the `SparseMatrixCSC` conveniences (`factor`, `solve`,
@@ -1524,21 +1537,27 @@ factorization.
 
 # easiest way to make this follow the defaults and naming conventions of LinearAlgebra?
 """
-    factor!(f::AAFactorization, [type::SparseFactorization_t]; options...)
+    factor!(f::AAFactorization, [kind]; options...)
 
-Explicitly compute the factorization. If `type` is not specified, the default
-is chosen from the matrix's kind attribute:
+Explicitly compute the factorization. `kind` is a `Symbol` (`:auto`, `:cholesky`,
+`:ldlt`, `:lu`, `:qr`, as for [`factor`](@ref)) or a `SparseFactorization_t`. If it
+is not specified (`:auto`), it is chosen from how the matrix is stored:
 
-  - stored as one triangle of a Hermitian (real symmetric or complex Hermitian)
-    matrix → Cholesky
-  - stored as one triangle of a complex symmetric matrix → LDLᵀ
+  - one triangle of a Hermitian (real symmetric or complex Hermitian) matrix →
+    Cholesky, and LDLᵀ if the matrix is not positive definite, as
+    `LinearAlgebra.factorize` falls back to Bunch-Kaufman
+  - one triangle of a complex symmetric matrix → LDLᵀ
   - otherwise square → LU (macOS 15.5+; falls back to QR on older systems)
   - rectangular → QR
+
+A factorization built from a `SparseMatrixCSC` (`AAFactorization(A)`) stores the
+matrix as `kind` needs: one triangle for Cholesky and LDLᵀ, both for the others.
 
 Called automatically by [`solve`](@ref) if the factorization has not yet been
 computed. A factorization that is already computed is left as is; use
 [`refactor!`](@ref) to recompute it (passing options to `factor!` then throws, as
-they would not apply).
+they would not apply, and so does passing another `kind`: build a new factorization
+with [`factor`](@ref) for it). [`factorization_kind`](@ref) tells which kind `f` holds.
 
 If the factorization fails numerically, `factor!` throws the exception of the
 corresponding `LinearAlgebra` factorization, unless `check = false`:
@@ -1585,6 +1604,9 @@ function factor!(aa_fact::AAFactorization{T},
             order = nothing, scaling = nothing, pivot_tolerance = nothing,
             zero_tolerance = nothing, check::Bool = true) where T<:vTypes
     if aa_fact._factorization.status != SparseYetToBeFactored
+        kind == SparseFactorizationTBD || _same_kind(kind, _kind(aa_fact)) || throw(ArgumentError(
+            "f already holds a $(_kind(aa_fact)) factorization, not $kind; build a new " *
+            "factorization with factor for another kind"))
         all(isnothing, (order, scaling, pivot_tolerance, zero_tolerance)) || throw(ArgumentError(
             "factor! does not recompute an existing factorization, so its options would " *
             "not apply; pass the numeric options to refactor! instead"))
@@ -1595,9 +1617,15 @@ function factor!(aa_fact::AAFactorization{T},
     if aa_fact._factorization.status == SparseYetToBeFactored
         sfopts = _symbolic_options_with(aa_fact, order)
         nfopts = _numeric_options_with(aa_fact, scaling, pivot_tolerance, zero_tolerance)
-        if kind == SparseFactorizationTBD
-            # Cholesky for Hermitian (incl. real symmetric); LU for square
-            # non-Hermitian (macOS 15.5+); QR otherwise.
+        auto = kind == SparseFactorizationTBD
+        source = aa_fact._source
+        if !auto && source !== nothing
+            # built from a SparseMatrixCSC: store it as the kind needs
+            aa_fact._matrix = _detect_structure(source, kind)
+        end
+        if auto
+            # Cholesky for Hermitian (incl. real symmetric), then LDLᵀ if it fails; LU for
+            # square non-Hermitian (macOS 15.5+); QR otherwise.
             nrow, ncol = size(aa_fact._matrix)
             lu_ok = something(_macos_version[], v"0.0.0") >= v"15.5"
             # A complex symmetric (not Hermitian) matrix stored as one triangle goes
@@ -1618,11 +1646,20 @@ function factor!(aa_fact::AAFactorization{T},
         # owning wrapper alive across the factorization call.
         fact = GC.@preserve aa_fact SparseFactor(kind, aa_fact._matrix.matrix, sfopts, nfopts)
         message = _take_reported_error()
+        if auto && kind == SparseFactorizationCholesky && fact.status == SparseStatusFailed
+            # not positive definite: LDLᵀ, as LinearAlgebra.factorize falls back to
+            # Bunch-Kaufman
+            _release(fact)
+            kind = SparseFactorizationLDLT
+            fact = GC.@preserve aa_fact SparseFactor(kind, aa_fact._matrix.matrix, sfopts, nfopts)
+            message = _take_reported_error()
+        end
         if fact.status == SparseStatusOk || (!check && _numerical_failure(fact))
             # with check = false, a failed factorization is kept; its symbolic
             # factorization, if any, stays valid for refactor!
             aa_fact._symbolic_options, aa_fact._numeric_options = sfopts, nfopts
             aa_fact._factorization = fact
+            aa_fact._source = nothing
         else
             # Leave the yet-to-be-factored placeholder in place, so that a later
             # factor! retries instead of reusing a broken factorization. (_release
@@ -1633,6 +1670,16 @@ function factor!(aa_fact::AAFactorization{T},
     end
     return aa_fact
 end
+
+factor!(aa_fact::AAFactorization, kind::Symbol; options...) =
+    factor!(aa_fact, _factor_kind(kind); options...)
+
+# whether the kind `requested` is that of a computed factorization of kind `actual`:
+# libSparse resolves the default LDLᵀ and LU kinds to a pivoting variant
+_same_kind(requested::SparseFactorization_t, actual::SparseFactorization_t) =
+    requested == actual ||
+    (requested == SparseFactorizationLDLT && actual == SparseFactorizationLDLTTPP) ||
+    (requested == SparseFactorizationLU && actual in (SparseFactorizationLUTPP, SparseFactorizationLUSPP))
 
 # whether `f` holds a valid symbolic factorization and numeric factors, possibly
 # from a failed numeric factorization (that refactor! can recompute)
