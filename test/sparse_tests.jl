@@ -382,8 +382,8 @@ end
             upper_tri[1, 3] = 1.0
             lower_tri[3, 1] = 1.0
             @test !istriu(AASparseMatrix(upper_tri))
-            upper = AASparseMatrix(upper_tri, AppleAccelerate.ATT_TRI_UPPER)
-            lower = AASparseMatrix(lower_tri, AppleAccelerate.ATT_TRI_LOWER)
+            upper = AASparseMatrix(UpperTriangular(upper_tri))
+            lower = AASparseMatrix(LowerTriangular(lower_tri))
             @test !issymmetric(upper) && !istril(upper) && istriu(upper)
             @test !issymmetric(lower) && istril(lower) && !istriu(lower)
         end
@@ -1159,11 +1159,11 @@ end
                                        rtol = T == Float32 ? 1.0f-6 : 1e-10, maxiter = 5000)
             @test isapprox(xp, xref; rtol = rtol)
             # Opaque-handle form.
-            P = AppleAccelerate.AAPreconditioner(Aaa; kind = :diagonal)
+            P = AppleAccelerate.AAPreconditioner(Aaa, :diagonal)
             xp2 = AppleAccelerate.solve(Aaa, b; method = :cg, preconditioner = P,
                                         rtol = T == Float32 ? 1.0f-6 : 1e-10, maxiter = 5000)
             @test isapprox(xp2, xref; rtol = rtol)
-            Ps = AppleAccelerate.AAPreconditioner(Aaa; kind = :diagscaling)
+            Ps = AppleAccelerate.AAPreconditioner(Aaa, :diagscaling)
             xp3 = AppleAccelerate.solve(Aaa, b; method = :cg, preconditioner = Ps,
                                         rtol = T == Float32 ? 1.0f-6 : 1e-10, maxiter = 5000)
             @test isapprox(xp3, xref; rtol = rtol)
@@ -1171,7 +1171,7 @@ end
 
         @testset "guards" begin
             A = AppleAccelerate.AASparseMatrix(SparseMatrixCSC{Float64,Int64}(sprandn(8, 8, 0.4) + 8I))
-            @test_throws ArgumentError AppleAccelerate.AAPreconditioner(A; kind = :bogus)
+            @test_throws ArgumentError AppleAccelerate.AAPreconditioner(A, :bogus)
         end
     end
 
@@ -1386,7 +1386,7 @@ end
                            rtol = T == ComplexF32 ? 1.0f-6 : 1e-11, maxiter = 5000),
                            xref; rtol = rtol)
             # Diagonal preconditioner also converges.
-            P = AA.AAPreconditioner(AASparseMatrix(Acsc); kind = :diagonal)
+            P = AA.AAPreconditioner(AASparseMatrix(Acsc), :diagonal)
             xp = AA.solve(AASparseMatrix(Acsc), b; method = :cg, preconditioner = P,
                           rtol = T == ComplexF32 ? 1.0f-6 : 1e-11, maxiter = 5000)
             @test isapprox(xp, xref; rtol = rtol)
@@ -1496,7 +1496,7 @@ end
             A = AASparseMatrix(SparseMatrixCSC{ComplexF64,Int64}(sprandn(ComplexF64, n, n, 0.3) + n * I))
             @test_throws DimensionMismatch AA.solve(A, rand(ComplexF64, n + 1); method = :cg)
             @test_throws ArgumentError AA.solve(A, rand(ComplexF64, n); method = :bogus)
-            @test_throws ArgumentError AA.AAPreconditioner(A; kind = :bogus)
+            @test_throws ArgumentError AA.AAPreconditioner(A, :bogus)
         end
     end
 
@@ -1704,7 +1704,7 @@ end
         @test AA.numeric_options(f).pivotTolerance == d.pivotTolerance
 
         # the LinearAlgebra spellings forward the options
-        A = AASparseMatrix(tril(S), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE)
+        A = AASparseMatrix(Symmetric(tril(S), :L))
         g = ldlt(A; pivot_tolerance = 0.25)
         @test AA.numeric_options(g).pivotTolerance == 0.25
         ldlt!(g, S; zero_tolerance = 1e3)
@@ -1770,21 +1770,21 @@ end
         n = 6
         K = spdiagm(-1 => ones(n - 1), 0 => [(-1)^i * 3.0 for i in 1:n], 1 => ones(n - 1))
         b = rand(n)
-        L = AASparseMatrix(tril(K), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE)
-        U = AASparseMatrix(triu(2K), AA.ATT_SYMMETRIC | AA.ATT_UPPER_TRIANGLE)
+        L = AASparseMatrix(Symmetric(tril(K), :L))
+        U = AASparseMatrix(Symmetric(triu(2K), :U))
         f = AA.factor(L, :ldlt)
         # the other triangle has as many entries, but is a different matrix to libSparse
         @test_throws ArgumentError AA.refactor!(f, U)
         @test_throws ArgumentError AA.refactor!(f, U; pivot_tolerance = 0.3)
         @test_throws ArgumentError AA.refactor!(f, AASparseMatrix(tril(K)))  # ordinary storage
         @test Matrix(K) * AA.solve(f, b) ≈ b                               # left as it was
-        AA.refactor!(f, AASparseMatrix(tril(2K), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE))
+        AA.refactor!(f, AASparseMatrix(Symmetric(tril(2K), :L)))
         @test 2 * Matrix(K) * AA.solve(f, b) ≈ b
         # a QR of a complex matrix stored as Hermitian refactorizes as a QR
         H = spdiagm(-1 => fill(1.0im, n - 1), 0 => fill(4.0 + 0im, n), 1 => fill(-1.0im, n - 1))
-        Hl = AASparseMatrix(tril(H), AA.ATT_HERMITIAN | AA.ATT_LOWER_TRIANGLE)
+        Hl = AASparseMatrix(Hermitian(tril(H), :L))
         g = AA.factor(Hl, :qr)
-        AA.refactor!(g, AASparseMatrix(tril(2H), AA.ATT_HERMITIAN | AA.ATT_LOWER_TRIANGLE))
+        AA.refactor!(g, AASparseMatrix(Hermitian(tril(2H), :L)))
         @test 2 * Matrix(H) * AA.solve(g, complex(b)) ≈ b
         # options are kept only once a factorization succeeds
         h = AA.AAFactorization(L)
@@ -1804,10 +1804,10 @@ end
         @test 3 * Matrix(S)' * AA.solve(q, bc) ≈ bc
         # a subfactor holds its own reference on the factors: refactor! with new options
         # releases f's old ones
-        c = AA.factor(AASparseMatrix(tril(K + 8I), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE), :cholesky)
+        c = AA.factor(AASparseMatrix(Symmetric(tril(K + 8I), :L)), :cholesky)
         sub = AA.subfactor(c, AA.SparseSubfactorL)
         y = sub * b
-        AA.refactor!(c, AASparseMatrix(tril(2K + 16I), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE); pivot_tolerance = 0.3)
+        AA.refactor!(c, AASparseMatrix(Symmetric(tril(2K + 16I), :L)); pivot_tolerance = 0.3)
         GC.gc()
         @test sub * b == y
         # Hungarian scalings that libSparse mishandles for LDLᵀ and Cholesky
@@ -1872,7 +1872,7 @@ end
         # an unfactored AAFactorization still cannot be refactored
         @test_throws ArgumentError AA.refactor!(AAFactorization(P), P)
         # the LinearAlgebra spellings take check
-        c = cholesky(AASparseMatrix(tril(Nd), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE); check = false)
+        c = cholesky(AASparseMatrix(Symmetric(tril(Nd), :L)); check = false)
         @test c isa AAFactorization && !issuccess(c)
         @test cholesky!(c, P; check = false) === c
         @test issuccess(c)
@@ -1958,7 +1958,7 @@ end
         b = rand(T, n)
         tol = T == Float32 ? 1e-3 : 1e-8
         half = (positive = n ÷ 2, zero = 0, negative = n ÷ 2)
-        lower(S) = AASparseMatrix(tril(S), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE)
+        lower(S) = AASparseMatrix(Symmetric(tril(S), :L))
         A = lower(K)
         @test nonzeros(A) == nonzeros(tril(K))
         @test nonzeros(transpose(A)) === nonzeros(A)
@@ -2001,7 +2001,7 @@ end
         H = SparseMatrixCSC{T,Int64}(spdiagm(0 => fill(4.0, n)) + spdiagm(1 => fill(im, n - 1)) - spdiagm(-1 => fill(im, n - 1)))
         b = rand(T, n)
         tol = real(T) == Float32 ? 1e-3 : 1e-8
-        A = AASparseMatrix(tril(H), AA.ATT_HERMITIAN | AA.ATT_LOWER_TRIANGLE)
+        A = AASparseMatrix(Hermitian(tril(H), :L))
         @test ishermitian(A)
         # with Cholesky: libSparse's complex Hermitian LDLᵀ refactorization can crash in
         # _SparseGetWorkspaceRequired (see the isolated "Hermitian LDLT refactor" test above)
@@ -2019,7 +2019,7 @@ end
         A = sparse(sprandn(ComplexF64, n, n, 0.3) + 10I)
         H = A + A' + 40I
         C = A + transpose(A) + 40I
-        M, HM, CM = AASparseMatrix(A), AASparseMatrix(tril(H), AA.ATT_HERMITIAN | AA.ATT_LOWER_TRIANGLE), AASparseMatrix(tril(C), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE)
+        M, HM, CM = AASparseMatrix(A), AASparseMatrix(Hermitian(tril(H), :L)), AASparseMatrix(Symmetric(tril(C), :L))
         b = rand(ComplexF64, n)
         # libSparse would solve with the conjugate matrix: rejected
         for (X, kinds) in ((adjoint(M), (:lu, AA.SparseFactorizationLUTPP)),
@@ -2134,8 +2134,8 @@ end
         @test Matrix(A)' * Matrix(A) * (c \ b) ≈ b
         @test_throws "SparseOrderCOLAMD" AA.factor(A, :lu; order = AA.SparseOrderCOLAMD)
         @test_throws ArgumentError AA.factor(A, AA.SparseFactorizationLUTPP; order = AA.SparseOrderCOLAMD)
-        @test_throws ArgumentError AA.factor(AASparseMatrix(tril(H), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE), :cholesky; order = AA.SparseOrderCOLAMD)
-        @test_throws ArgumentError AA.factor(AASparseMatrix(tril(H), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE), :ldlt; order = AA.SparseOrderCOLAMD)
+        @test_throws ArgumentError AA.factor(AASparseMatrix(Symmetric(tril(H), :L)), :cholesky; order = AA.SparseOrderCOLAMD)
+        @test_throws ArgumentError AA.factor(AASparseMatrix(Symmetric(tril(H), :L)), :ldlt; order = AA.SparseOrderCOLAMD)
     end
 
     # (libSparse factors a complex symmetric matrix that is not Hermitian on macOS 26+)
@@ -2143,10 +2143,10 @@ end
     @testset "inertia of a complex symmetric matrix" begin
         AA = AppleAccelerate
         C = spdiagm(-1 => fill(1.0im, 5), 0 => fill(4.0 + 1im, 6), 1 => fill(1.0im, 5))
-        f = AA.factor(AASparseMatrix(tril(C), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE), :ldlt)
+        f = AA.factor(AASparseMatrix(Symmetric(tril(C), :L)), :ldlt)
         @test_throws "Hermitian" AA.inertia(f)
         H = spdiagm(-1 => fill(1.0im, 5), 0 => fill(4.0 + 0im, 6), 1 => fill(-1.0im, 5))
-        @test AA.inertia(AA.factor(AASparseMatrix(tril(H), AA.ATT_HERMITIAN | AA.ATT_LOWER_TRIANGLE), :ldlt)) == (positive = 6, zero = 0, negative = 0)
+        @test AA.inertia(AA.factor(AASparseMatrix(Hermitian(tril(H), :L)), :ldlt)) == (positive = 6, zero = 0, negative = 0)
     end
 
     something(AppleAccelerate.get_macos_version(), v"0.0.0") >= v"15.5" &&
@@ -2225,7 +2225,7 @@ end
         # LU and CholeskyAtA do not read one-triangle storage: they throw, through every
         # way of building the storage and every entry point; QR reads it
         stored_sym = (AASparseMatrix(Symmetric(K, :L)),
-                      AASparseMatrix(tril(K), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE))
+                      AASparseMatrix(Symmetric(tril(K), :L)))
         for A in stored_sym
             if something(AA.get_macos_version(), v"0.0.0") >= v"15.5"
                 @test_throws ArgumentError AA.factor(A, :lu)
@@ -2473,5 +2473,39 @@ end
         @test AASparseMatrix(V) == W
         @test SparseMatrixCSC(AASparseMatrix(Symmetric(V, :L))) == sparse(Symmetric(W, :L))
         @test_throws "sorted" AASparseMatrix(V; copy = false)
+    end
+
+    @testset "deprecated spellings" begin
+        AA = AppleAccelerate
+        n = 6
+        K = spdiagm(-1 => ones(n - 1), 0 => fill(4.0, n), 1 => ones(n - 1))
+        # attributes: Symmetric, Hermitian, LowerTriangular, UpperTriangular instead
+        @test_deprecated AASparseMatrix(tril(K), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE)
+        @test_deprecated AASparseMatrix(round.(Int, tril(K)), AA.ATT_SYMMETRIC | AA.ATT_LOWER_TRIANGLE)
+        L = AASparseMatrix(LowerTriangular(K))
+        @test istril(L) && L == tril(K) && L * ones(n) ≈ tril(K) * ones(n)
+        U = AASparseMatrix(UpperTriangular(K))
+        @test istriu(U) && U == triu(K)
+        T = tril(K)
+        @test nonzeros(AASparseMatrix(LowerTriangular(T); copy = false)) === nonzeros(T)
+        @test_throws "only the triangle" AASparseMatrix(LowerTriangular(K); copy = false)
+        # the preconditioner type is positional
+        @test_deprecated AA.AAPreconditioner(AASparseMatrix(K); kind = :diagscaling)
+    end
+
+    @testset "refactor! of a view" begin
+        AA = AppleAccelerate
+        A = sprandn(6, 6, 0.5) + 5I
+        B = copy(A); nonzeros(B) .*= 2
+        b = rand(6)
+        # a SparseMatrixCSC takes the place of the parent of the view
+        f = AA.factor(transpose(AASparseMatrix(A)), :lu)
+        refactor!(f, B)
+        @test transpose(Matrix(B)) * (f \ b) ≈ b
+        refactor!(f, transpose(AASparseMatrix(A)))
+        @test transpose(Matrix(A)) * (f \ b) ≈ b
+        @test_throws "stored as the factored one" refactor!(f, AASparseMatrix(B))
+        # the pivot tolerance is in [0, 0.5]
+        @test_throws "[0, 0.5]" refactor!(f; pivot_tolerance = 0.6)
     end
 end

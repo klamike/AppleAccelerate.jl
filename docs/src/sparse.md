@@ -413,7 +413,7 @@ Pass `preconditioner = :diagonal` or `:diagscaling` to `solve`, or build a reusa
 import AppleAccelerate: AASparseMatrix, AAPreconditioner, solve
 
 A = AASparseMatrix(let M = sprandn(200, 200, 0.02); M * M' + 200I end)
-P = AAPreconditioner(A; kind = :diagonal)
+P = AAPreconditioner(A, :diagonal)
 x = solve(A, randn(200); method = :cg, preconditioner = P, rtol = 1e-10)
 nothing # hide
 ```

@@ -945,11 +945,8 @@ struct AASparseMatrix{T<:vTypes} <: AbstractMatrix{T}
     _nzval::Vector{T}
 end
 
-# I use StridedVector here because it allows for views/references,
-# so you can do shallow copies: same pointed-to data. Better way?
-"""Constructor for advanced usage: col and row here are 0-indexed CSC data.
-Could allow for shared  `_colptr`, `_rowval`, `_nzval` between multiple
-structs via views or references. Currently unused."""
+# Internal: wrap 0-based CSC data (libSparse's index types) as is, without a copy;
+# the arrays must stay alive and unchanged in size with the matrix.
 function AASparseMatrix(n::Int, m::Int,
             col::StridedVector{Clong}, row::StridedVector{Cint},
             data::StridedVector{T},
@@ -966,6 +963,20 @@ end
 
 function AASparseMatrix(sparseM::SparseMatrixCSC{T, <:Integer},
                         attributes::att_type = ATT_ORDINARY; copy::Bool = true) where T<:vTypes
+    _depwarn_attributes(attributes)
+    return _aa_sparse(sparseM, attributes, copy)
+end
+
+function _depwarn_attributes(attributes::att_type)
+    attributes == ATT_ORDINARY || Base.depwarn(
+        "AASparseMatrix(A::SparseMatrixCSC, attributes) is deprecated: use " *
+        "AASparseMatrix(Symmetric(A, :L)) or AASparseMatrix(Hermitian(A, :L)) for one " *
+        "triangle of a symmetric or Hermitian matrix, and AASparseMatrix(LowerTriangular(A)) " *
+        "or AASparseMatrix(UpperTriangular(A)) for a triangular one", :AASparseMatrix)
+    return
+end
+
+function _aa_sparse(sparseM::SparseMatrixCSC{T}, attributes::att_type, copy::Bool) where T<:vTypes
     # NOTE: we deliberately do NOT auto-tag unit-triangular matrices. libSparse
     # treats ATT_UNIT_TRIANGULAR as an *implicit* unit diagonal, but we keep the
     # stored diagonal in the CSC data, so tagging it would double-count the
@@ -1007,7 +1018,31 @@ _aa_eltype(::Type{T}) where {T<:Number} =
 function AASparseMatrix(sparseM::SparseMatrixCSC{Tv, Ti},
                         attributes::att_type = ATT_ORDINARY; copy::Bool = true) where {Tv<:Number, Ti<:Integer}
     copy || throw(ArgumentError(_NO_SHARING(Tv)))
-    return AASparseMatrix(SparseMatrixCSC{_aa_eltype(Tv), Ti}(sparseM), attributes)
+    _depwarn_attributes(attributes)
+    return _aa_sparse(SparseMatrixCSC{_aa_eltype(Tv), Ti}(sparseM), attributes, true)
+end
+
+"""
+    AASparseMatrix(L::LowerTriangular{<:Number, <:SparseMatrixCSC}; copy = true)
+    AASparseMatrix(U::UpperTriangular{<:Number, <:SparseMatrixCSC}; copy = true)
+
+Store the triangle of a triangular matrix, with the triangular attributes; the other
+triangle of the parent is ignored, as in `LowerTriangular`. With `copy = false`, the
+parent must hold only that triangle, whose values are then shared, as for
+[`AASparseMatrix(::Symmetric)`](@ref AASparseMatrix(::Symmetric{<:Number, <:SparseMatrixCSC})).
+"""
+function AASparseMatrix(W::Union{LowerTriangular{<:Number, <:SparseMatrixCSC},
+                                 UpperTriangular{<:Number, <:SparseMatrixCSC}}; copy::Bool = true)
+    P = parent(W)
+    lower = W isa LowerTriangular
+    stored = copy ? (lower ? tril(P) : triu(P)) : P
+    copy || (lower ? istril(P) : istriu(P)) || throw(ArgumentError(
+        "copy = false requires the parent to hold only the triangle " *
+        "$(lower ? 'L' : 'U'), as $(lower ? "tril" : "triu")(A) does"))
+    Tv = _aa_eltype(eltype(P))
+    copy || eltype(P) === Tv || throw(ArgumentError(_NO_SHARING(eltype(P))))
+    S = eltype(stored) === Tv ? stored : SparseMatrixCSC{Tv}(stored)
+    return _aa_sparse(S, lower ? ATT_TRI_LOWER : ATT_TRI_UPPER, copy)
 end
 
 _NO_SHARING(Tv) = "copy = false requires an element type that libSparse supports " *
@@ -1626,7 +1661,8 @@ const _OPTIONS_DOC = """
     `SparseScalingHungarianScalingOnly` and, for LU only,
     `SparseScalingHungarianScalingAndOrdering`, which [`refactor!`](@ref) cannot reuse).
   - `pivot_tolerance`: relative pivot threshold of the pivoting factorizations
-    (TPP, SPP), in `[0, 0.5]`; libSparse's default is `0.1` for `Float32` and
+    (TPP, SPP), in `[0, 0.5]`: a larger value throws an `ArgumentError` (libSparse
+    would silently use `0.5`). libSparse's default is `0.1` for `Float32` and
     `0.01` for `Float64`.
   - `zero_tolerance`: pivots smaller in absolute value are treated as zero;
     libSparse's default is `eps(real(T)) * 1e-4`.
@@ -2022,6 +2058,11 @@ Without `A`, `f` is refactorized from the current values of the matrix it holds:
 the `AASparseMatrix` it was built from, or the last one passed to `refactor!` (a
 `SparseMatrixCSC` is copied into a new one, which `f` holds). Its values can be
 updated in place through `nonzeros`, without building a new matrix.
+
+If `f` factors a view, `transpose(B)` or `adjoint(B)`, a `SparseMatrixCSC` `A` takes
+the place of `B`: `f` then factors `transpose(A)` (or `adjoint(A)`), not `A`. An
+`AASparseMatrix` must have the view itself (`transpose(AASparseMatrix(A))`);
+otherwise `refactor!` throws an `ArgumentError`.
 
 This is substantially cheaper than building a fresh [`AAFactorization`](@ref)
 whenever a matrix changes values but not structure — the common case in Newton
@@ -2420,14 +2461,21 @@ for (T, suff) in _RAW_SUFFIX
 end
 
 """
-    AAPreconditioner(A::AASparseMatrix; kind = :diagonal)
+    AAPreconditioner(A::AASparseMatrix, type = :diagonal)
 
 Construct a preconditioner for `A` to accelerate the iterative solvers
-([`solve`](@ref) with a `method` keyword). `kind` is `:diagonal` (Jacobi) or
+([`solve`](@ref) with a `method` keyword). `type` is `:diagonal` (Jacobi) or
 `:diagscaling`. `Float32`/`Float64`, and (macOS 15.5+) `ComplexF32`/`ComplexF64`.
+(The keyword `kind` for the type is deprecated.)
 """
-function AAPreconditioner(A::AASparseMatrix{T}; kind::Symbol = :diagonal) where {T<:vTypes}
-    return _create_preconditioner(_precond_symbol(kind), A)
+function AAPreconditioner(A::AASparseMatrix{T}, type::Symbol = :diagonal;
+                          kind::Union{Symbol,Nothing} = nothing) where {T<:vTypes}
+    if kind !== nothing
+        Base.depwarn("AAPreconditioner(A; kind = $(repr(kind))) is deprecated: use " *
+                     "AAPreconditioner(A, $(repr(kind)))", :AAPreconditioner)
+        type = kind
+    end
+    return _create_preconditioner(_precond_symbol(type), A)
 end
 
 # ============================================================
