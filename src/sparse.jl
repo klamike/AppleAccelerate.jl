@@ -920,13 +920,23 @@ end
 # AASparseMatrix
 # ============================================================
 
-@doc """Matrix wrapper, containing the Apple sparse matrix struct
-and the pointed-to data. Construct from a `SparseMatrixCSC`.
+@doc """
+    AASparseMatrix(A::SparseMatrixCSC; copy = true)
 
-Multiplication (`*`) and multiply-add (`muladd!`) with both
-`Vector` and `Matrix` objects are working.
-`transpose` creates a new matrix structure with the opposite
-transpose flag, that references the same CSC data.
+Matrix wrapper, containing the Apple sparse matrix struct and the pointed-to data.
+Construct from a `SparseMatrixCSC`, stored as it is (both triangles), or from a
+`Symmetric` or `Hermitian` wrapper of one, stored as one triangle.
+
+With `copy = false`, the values are those of `A`, shared rather than copied (the
+element type must then be one that libSparse supports): writing to `nonzeros(A)`
+changes the `AASparseMatrix`, and [`refactor!`](@ref)`(f)` refactorizes it in place.
+The indices are always converted to libSparse's. Row indices that are not sorted
+within each column are sorted in the copy (`copy = false` throws for them).
+
+Multiplication (`*`), multiply-add (`muladd!`) and `\\` (with [`factor`](@ref)) work
+with both `Vector` and `Matrix` objects. `transpose` creates a new matrix structure
+with the opposite transpose flag, that references the same CSC data; `copy` and
+`similar` keep the storage and the attributes.
 """
 struct AASparseMatrix{T<:vTypes} <: AbstractMatrix{T}
     matrix::SparseMatrix{T}
@@ -955,16 +965,35 @@ function AASparseMatrix(n::Int, m::Int,
 end
 
 function AASparseMatrix(sparseM::SparseMatrixCSC{T, <:Integer},
-                        attributes::att_type = ATT_ORDINARY) where T<:vTypes
+                        attributes::att_type = ATT_ORDINARY; copy::Bool = true) where T<:vTypes
     # NOTE: we deliberately do NOT auto-tag unit-triangular matrices. libSparse
     # treats ATT_UNIT_TRIANGULAR as an *implicit* unit diagonal, but we keep the
     # stored diagonal in the CSC data, so tagging it would double-count the
     # diagonal in both multiply and solve. The plain ATT_TRIANGULAR path is
     # correct for stored diagonals.
+    sparseM = _with_sorted_rows(sparseM, copy)
     c = Clong.(sparseM.colptr .+ -1)
     r = Cint.(sparseM.rowval .+ -1)
-    vals = copy(sparseM.nzval)
+    vals = copy ? Base.copy(sparseM.nzval) : sparseM.nzval
     return AASparseMatrix(size(sparseM)..., c, r, vals, attributes)
+end
+
+# libSparse, and the lookups of `getindex`, need the row indices of each column sorted,
+# as SparseArrays keeps them; a matrix built directly from its fields may not. Sort them
+# in a copy, or throw if the values are to be shared.
+function _with_sorted_rows(S::SparseMatrixCSC, copy::Bool)
+    rows = rowvals(S)
+    all(j -> issorted(view(rows, nzrange(S, j))), axes(S, 2)) && return S
+    copy || throw(ArgumentError("copy = false requires the row indices of each column " *
+        "to be sorted, as they are in a SparseMatrixCSC built by SparseArrays"))
+    rows, vals = Base.copy(rows), Base.copy(nonzeros(S))
+    for j in axes(S, 2)
+        r = nzrange(S, j)
+        p = sortperm(view(rows, r))
+        rows[r] = rows[r][p]
+        vals[r] = vals[r][p]
+    end
+    return SparseMatrixCSC(size(S)..., Base.copy(SparseArrays.getcolptr(S)), rows, vals)
 end
 
 # libSparse element type used for a Julia element type it has no kernels for:
@@ -976,9 +1005,13 @@ _aa_eltype(::Type{T}) where {T<:Number} =
 
 # Any other numeric element type: convert the values, then wrap.
 function AASparseMatrix(sparseM::SparseMatrixCSC{Tv, Ti},
-                        attributes::att_type = ATT_ORDINARY) where {Tv<:Number, Ti<:Integer}
+                        attributes::att_type = ATT_ORDINARY; copy::Bool = true) where {Tv<:Number, Ti<:Integer}
+    copy || throw(ArgumentError(_NO_SHARING(Tv)))
     return AASparseMatrix(SparseMatrixCSC{_aa_eltype(Tv), Ti}(sparseM), attributes)
 end
+
+_NO_SHARING(Tv) = "copy = false requires an element type that libSparse supports " *
+    "(Float32, Float64, ComplexF32, ComplexF64), not $Tv: the values must be converted"
 
 const _SymmetricCSC = Union{Symmetric{<:Number, <:SparseMatrixCSC}, Hermitian{<:Number, <:SparseMatrixCSC}}
 
@@ -994,6 +1027,33 @@ place, without rebuilding the matrix. The sparsity pattern cannot change.
 """
 SparseArrays.nonzeros(A::AASparseMatrix) = A._nzval
 
+# libSparse's 0-based indices, read as 1-based without a copy
+struct _OneBased{V<:AbstractVector{<:Integer}} <: AbstractVector{Int}
+    indices::V
+end
+Base.size(v::_OneBased) = size(v.indices)
+Base.@propagate_inbounds Base.getindex(v::_OneBased, i::Int) = Int(v.indices[i]) + 1
+Base.IndexStyle(::Type{<:_OneBased}) = IndexLinear()
+
+"""
+    nnz(A::AASparseMatrix) -> Int
+    nzrange(A::AASparseMatrix, j) -> UnitRange{Int}
+    rowvals(A::AASparseMatrix) -> AbstractVector{Int}
+    SparseArrays.getcolptr(A::AASparseMatrix) -> AbstractVector{Int}
+
+The stored pattern of `A`, as for a `SparseMatrixCSC`: `nonzeros(A)[k]` for `k` in
+`nzrange(A, j)` is stored at row `rowvals(A)[k]` of column `j`. Like
+[`nonzeros`](@ref SparseArrays.nonzeros(::AASparseMatrix)), they describe the storage:
+one triangle of a symmetric or Hermitian matrix, and for `transpose(A)` and
+`adjoint(A)`, the pattern of `A`. `rowvals` and `getcolptr` are 1-based views of
+libSparse's 0-based indices, not copies.
+"""
+SparseArrays.nnz(A::AASparseMatrix) = length(A._nzval)
+SparseArrays.nzrange(A::AASparseMatrix, j::Integer) =
+    (Int(A._colptr[j]) + 1):Int(A._colptr[j + 1])
+SparseArrays.rowvals(A::AASparseMatrix) = _OneBased(A._rowval)
+SparseArrays.getcolptr(A::AASparseMatrix) = _OneBased(A._colptr)
+
 """
     AASparseMatrix(S::Symmetric{<:Number, <:SparseMatrixCSC})
     AASparseMatrix(H::Hermitian{<:Number, <:SparseMatrixCSC})
@@ -1007,15 +1067,34 @@ part of a Hermitian matrix's diagonal. A real `Hermitian` matrix is symmetric.
 This is how to get symmetric storage, which Cholesky and LDLᵀ factorizations need:
 `AASparseMatrix(::SparseMatrixCSC)` stores the matrix as it is. The matrix is not
 tested for symmetry, so the lower triangle of a symmetric matrix can be wrapped as is.
+
+With `copy = false`, the values are those of the parent, shared rather than copied:
+then the parent must hold only the triangle that `S` refers to (as `tril(A)` or
+`triu(A)` does), of an element type libSparse supports, with a real diagonal if `S` is
+a complex `Hermitian`. Writing to `nonzeros` of the parent then changes the
+`AASparseMatrix`, and [`refactor!`](@ref)`(f)` refactorizes it in place. (The indices
+are always converted to libSparse's.)
 """
-function AASparseMatrix(S::_SymmetricCSC)
-    P = parent(S)
+function AASparseMatrix(S::_SymmetricCSC; copy::Bool = true)
+    P = _with_sorted_rows(parent(S), copy)
     Tv = _aa_eltype(eltype(P))
-    # the stored triangle, copied once into the libSparse element and index types
-    stored = S.uplo == 'L' ? tril(P) : triu(P)
-    vals = eltype(stored) === Tv ? nonzeros(stored) : Vector{Tv}(nonzeros(stored))
     hermitian = S isa Hermitian && Tv <: Complex
-    if hermitian
+    if copy
+        # the stored triangle, copied once into the libSparse element and index types
+        stored = S.uplo == 'L' ? tril(P) : triu(P)
+        vals = eltype(stored) === Tv ? nonzeros(stored) : Vector{Tv}(nonzeros(stored))
+    else
+        eltype(P) === Tv || throw(ArgumentError(_NO_SHARING(eltype(P))))
+        (S.uplo == 'L' ? istril(P) : istriu(P)) || throw(ArgumentError(
+            "copy = false requires the parent to hold only the triangle $(S.uplo), " *
+            "as $(S.uplo == 'L' ? "tril" : "triu")(A) does"))
+        hermitian && any(j -> any(k -> rowvals(P)[k] == j && !isreal(nonzeros(P)[k]),
+                                  nzrange(P, j)), axes(P, 2)) &&
+            throw(ArgumentError("copy = false requires the diagonal of a Hermitian " *
+                "matrix to be real"))
+        stored, vals = P, nonzeros(P)
+    end
+    if hermitian && copy
         # as in `Hermitian`, the diagonal of a Hermitian matrix is real
         for j in 1:size(stored, 2), k in nzrange(stored, j)
             rowvals(stored)[k] == j && (vals[k] = real(vals[k]))
@@ -1280,6 +1359,28 @@ Factorize `A` with the kind that [`factor`](@ref) picks by default (`:auto`), as
 `LinearAlgebra.factorize` does for other matrices. The same as `factor(A)`.
 """
 LinearAlgebra.factorize(A::AASparseMatrix{T}) where T<:vTypes = factor(A)
+
+"""
+    A \\ b
+
+Solve `A x = b` with a factorization of `A` of the kind that [`factor`](@ref) picks
+by default. To solve with the same matrix again, keep the factorization:
+`f = factor(A)`, then `f \\ b`.
+"""
+Base.:(\)(A::AASparseMatrix{T}, b::StridedVecOrMat{T}) where T<:vTypes = factor(A) \ b
+
+# an AASparseMatrix with the storage, attributes and view of `A`, and new values
+function _with_values(A::AASparseMatrix, vals::Vector)
+    st = A.matrix.structure
+    return AASparseMatrix(Int(st.rowCount), Int(st.columnCount), copy(A._colptr),
+                          copy(A._rowval), vals, st.attributes)
+end
+
+Base.copy(A::AASparseMatrix) = _with_values(A, copy(A._nzval))
+
+# the same pattern, storage and attributes; the values are undefined, as for `similar`
+Base.similar(A::AASparseMatrix{T}) where T = _with_values(A, similar(A._nzval))
+Base.similar(A::AASparseMatrix, ::Type{S}) where S<:vTypes = _with_values(A, similar(A._nzval, S))
 
 # julia's LinearAlgebra module doesn't provide similar constructors.
 function AAFactorization(M::SparseMatrixCSC)

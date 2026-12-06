@@ -2420,4 +2420,58 @@ end
         @test factor!(f, :ldlt) === f
         @test_throws ArgumentError factor!(f, :cholesky)
     end
+
+    @testset "AASparseMatrix as a sparse matrix" begin
+        AA = AppleAccelerate
+        n = 8
+        K = spdiagm(-1 => ones(n - 1), 0 => [(-1)^i * 4.0 for i in 1:n], 1 => ones(n - 1))
+        b = rand(n)
+        A = AASparseMatrix(Symmetric(K, :L))
+        # \ factorizes, with the kind factor picks
+        @test K * (A \ b) ≈ b
+        U = sprandn(n, n, 0.4) + 10I
+        @test U * (AASparseMatrix(U) \ b) ≈ b
+        @test K * (factorize(A) \ b) ≈ b
+        # copy and similar keep the type, the storage and the attributes
+        C = copy(A)
+        @test C isa AASparseMatrix{Float64} && issymmetric(C) && C == A
+        @test nonzeros(C) !== nonzeros(A)
+        @test similar(A) isa AASparseMatrix{Float64} && issymmetric(similar(A))
+        @test similar(A, Float32) isa AASparseMatrix{Float32} && nnz(similar(A, Float32)) == nnz(A)
+        t = transpose(AASparseMatrix(sprandn(3, 4, 0.6)))
+        @test size(copy(t)) == (4, 3) && copy(t) == t
+        # the pattern, as for a SparseMatrixCSC: that of the stored triangle
+        L = tril(K)
+        @test nnz(A) == nnz(L)
+        @test rowvals(A) == rowvals(L)
+        @test SparseArrays.getcolptr(A) == SparseArrays.getcolptr(L)
+        @test all(nzrange(A, j) == nzrange(L, j) for j in 1:n)
+        @test all(nonzeros(A)[k] == K[rowvals(A)[k], j] for j in 1:n for k in nzrange(A, j))
+        # copy = false shares the values
+        L = tril(K)
+        B = AASparseMatrix(Symmetric(L, :L); copy = false)
+        @test nonzeros(B) === nonzeros(L)
+        f = AA.factor(B)
+        nonzeros(L) .*= 2
+        refactor!(f)
+        @test 2K * (f \ b) ≈ b
+        S = copy(K)
+        @test nonzeros(AASparseMatrix(S; copy = false)) === nonzeros(S)
+        H = sparse(ComplexF64.(K) + spdiagm(1 => fill(1im, n - 1), -1 => fill(-1im, n - 1)))
+        HL = tril(H)
+        @test nonzeros(AASparseMatrix(Hermitian(HL, :L); copy = false)) === nonzeros(HL)
+        # ... and needs values that can be shared
+        @test_throws "only the triangle" AASparseMatrix(Symmetric(K, :L); copy = false)
+        @test_throws "only the triangle" AASparseMatrix(Symmetric(tril(K), :U); copy = false)
+        @test_throws "element type" AASparseMatrix(round.(Int, K); copy = false)
+        @test_throws "element type" AASparseMatrix(Symmetric(round.(Int, tril(K)), :L); copy = false)
+        HL[1, 1] += 1im
+        @test_throws "real" AASparseMatrix(Hermitian(HL, :L); copy = false)
+        # row indices that are not sorted within a column: sorted in a copy
+        V = SparseMatrixCSC(3, 3, [1, 3, 4, 5], [2, 1, 2, 3], [2.0, 1.0, 3.0, 4.0])
+        W = sparse([1, 2, 2, 3], [1, 1, 2, 3], [1.0, 2.0, 3.0, 4.0])
+        @test AASparseMatrix(V) == W
+        @test SparseMatrixCSC(AASparseMatrix(Symmetric(V, :L))) == sparse(Symmetric(W, :L))
+        @test_throws "sorted" AASparseMatrix(V; copy = false)
+    end
 end

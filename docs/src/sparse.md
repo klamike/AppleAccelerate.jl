@@ -516,6 +516,9 @@ AppleAccelerate.has_inertia
 AppleAccelerate.factored_matrix
 AppleAccelerate.Base.size(::AppleAccelerate.AAFactorization)
 AppleAccelerate.SparseArrays.nonzeros(::AppleAccelerate.AASparseMatrix)
+AppleAccelerate.SparseArrays.nnz(::AppleAccelerate.AASparseMatrix)
+AppleAccelerate.Base.:(\)(::AppleAccelerate.AASparseMatrix{T}, ::StridedVecOrMat{T}) where T<:AppleAccelerate.vTypes
+AppleAccelerate.LinearAlgebra.factorize(::AppleAccelerate.AASparseMatrix)
 AppleAccelerate.AAPreconditioner
 AppleAccelerate.solve_workspace_size
 AppleAccelerate.subfactor
