@@ -8,7 +8,8 @@ using Aqua
 # representative name per subsystem file; on macOS the same list is checked the other way
 # round so a rename can't leave the non-Apple assertion vacuously true.
 @testset "Namespace contract" begin
-    @test names(AppleAccelerate) == [:AppleAccelerate]
+    # (`names` also lists the names declared `public`, which are not exported)
+    @test filter(n -> Base.isexported(AppleAccelerate, n), names(AppleAccelerate)) == [:AppleAccelerate]
     subsystem_names = [:LibAccelerate, :exp, :VMATH_COVERAGE, :SIMDMath, :vmags, :fft,
                        :AASparseMatrix, :integrate, :bnns_reduce, :scale_PlanarF]
     defined = names(AppleAccelerate; all = true, imported = false)

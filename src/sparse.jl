@@ -3233,3 +3233,18 @@ function inertia(f::AAFactorization{T}) where {T<:vTypes}
     rc == 0 || error("SparseGetInertia failed with status $rc")
     return result
 end
+
+# ============================================================
+# Public API (not exported: use it qualified, `AppleAccelerate.factor`)
+# ============================================================
+eval(Expr(:public,
+    :AASparseMatrix, :AAFactorization, :AAPreconditioner, :AASubfactor,
+    :factor, :factor!, :refactor!, :solve, :solve!, :solve_workspace_size, :muladd!,
+    :inertia, :has_inertia, :factorization_kind, :factored_matrix, :subfactor,
+    :symbolic_options, :numeric_options, :update_partial_lu!,
+    # the options and kinds, and their values
+    :SparseFactorization_t, :SparseOrder_t, :SparseScaling_t, :SparseSubfactor_t,
+    (Symbol(x) for E in (SparseFactorization_t, SparseOrder_t, SparseScaling_t)
+               for x in instances(E) if x != SparseFactorizationTBD)...,
+    (n for n in names(@__MODULE__; all = true)
+       if startswith(string(n), "SparseSubfactor") && n != :SparseSubfactor_t)...))

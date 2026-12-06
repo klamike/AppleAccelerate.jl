@@ -2508,4 +2508,15 @@ end
         # the pivot tolerance is in [0, 0.5]
         @test_throws "[0, 0.5]" refactor!(f; pivot_tolerance = 0.6)
     end
+
+    @testset "public API" begin
+        AA = AppleAccelerate
+        for n in (:AASparseMatrix, :AAFactorization, :factor, :factor!, :refactor!, :solve,
+                  :factorization_kind, :has_inertia, :factored_matrix, :inertia,
+                  :SparseFactorizationLDLTTPP, :SparseOrderAMD, :SparseScalingUser, :SparseSubfactorQ)
+            @test Base.ispublic(AA, n)
+        end
+        @test !Base.ispublic(AA, :SparseFactorizationTBD)
+        @test !Base.isexported(AA, :factor)
+    end
 end
